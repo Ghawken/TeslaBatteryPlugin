@@ -5,6 +5,20 @@
 
 ---
 
+## 1.0.36 — 2026-12-06
+- **Fixed online features failing with `401 token expired` ~8 hours after plugin start.** The access token was never refreshed: the `authorized` guard treated an expired token as valid, and Owner API calls bypassed teslapy's auto-refresh
+- Access token now refreshed 5 minutes before expiry; on a 401 the token is force-refreshed and the request retried once (no more 5 s stall of the polling loop)
+- Refresh uses the cached (most recently rotated) refresh token, falling back to the one in Plugin Config; rotated tokens are saved back to Plugin Config. Pasting a new token in Plugin Config takes priority
+- Single teslapy session for the plugin's lifetime (was a new, unclosed session on every call); sessions closed on shutdown
+- Token cache moved to `Preferences/Plugins/<pluginId>/cache.json` so it survives plugin updates (existing cache migrated automatically)
+- Removed `revokeToken()` after mode/reserve changes — it invalidated the cached access token and caused 401s until the next refresh
+- Restored `Events.xml` — Grid Loss, Grid Restored, Grid Fault, Battery Charging/Discharging and Solar Exporting triggers are available again; `solarExporting` and `gridFault` now actually fire
+- Online site info (mode, reserve, storm mode) and tariff now refresh every 15 minutes, not only once per session
+- TLS certificate verification enabled for Tesla Owner API calls (local Powerwall still uses its self-signed cert)
+- Energy site ID looked up once per session; guard for accounts with no energy site
+- Auth failures logged once as an error (with a "restored" message on recovery) instead of every 10 minutes; after a failed refresh, retries back off for 15 minutes (a newly pasted token bypasses this)
+- Minor: `gridConnected` attribute unified, deprecated `activeCount()`/`debugLog`/`errorLog` replaced, tariff debug messages corrected, macOS 26 Tahoe recognised
+
 ## 1.0.35 — 2026-06-18
 - Fixed 403 Forbidden errors from Tesla Owner API caused by Tesla enforcing TLS 1.3
 - Added `TLSAdapter` to bundled `teslapy` library — pins all HTTPS connections to TLS 1.3 only

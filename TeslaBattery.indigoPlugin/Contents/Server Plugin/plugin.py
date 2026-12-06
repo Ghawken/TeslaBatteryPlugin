@@ -16,7 +16,7 @@ import time as t
 import teslapy
 
 import os
-#import shutil
+import shutil
 import sys
 import platform
 #import urlparse
@@ -48,6 +48,10 @@ except:
 __author__ = "GlennNZ"
 __copyright__ = "Copyright 2017-2025 GlennNZ"
 __title__ = "TeslaBattery IndigoPlugin"
+
+OWNER_API_BASE = "https://owner-api.teslamotors.com/api/1/energy_sites"
+TOKEN_REFRESH_MARGIN = 300  # seconds before expiry to refresh the Tesla access token
+TOKEN_RETRY_BACKOFF = 900   # seconds to wait after a failed refresh before trying Tesla again
 
 
 
@@ -237,8 +241,14 @@ class Plugin(indigo.PluginBase):
         self.tesla_tarriff_rate = ""
 
         self.battery_percent_charged_int = 0
-        self.GridConnected = True ## Setup for Grid Connection
+        self.gridConnected = True ## Setup for Grid Connection
         self.energysiteid = None
+
+        # Tesla online (Owner API) session state
+        self.ownerSession = requests.Session()   # verified TLS; reused for all Owner API calls
+        self.knownRefreshToken = self.pluginPrefs.get('refreshToken', '') or ''
+        self.authFailed = False
+        self.nextAuthRetry = 0
 
         if 'Tesla Battery Gateway' not in indigo.devices.folders:
             indigo.devices.folder.create('Tesla Battery Gateway')
@@ -291,7 +301,8 @@ class Plugin(indigo.PluginBase):
             "12": "Monterey",
             "13": "Ventura",
             "14": "Sonoma",
-            "15": "Sequoia"
+            "15": "Sequoia",
+            "26": "Tahoe"
         }
         major_version_parts = version.split(".")
         # If the version is "11" or later, use only the first number as the key
@@ -304,19 +315,19 @@ class Plugin(indigo.PluginBase):
         return versions.get(major_version, f"Unknown macOS version for {version}")
 
     def __del__(self):
-        self.debugLog(u"__del__ method called.")
+        self.logger.debug(u"__del__ method called.")
         indigo.PluginBase.__del__(self)
 
     def closedPrefsConfigUi(self, valuesDict, userCancelled):
 
-        self.debugLog(u"closedPrefsConfigUi() method called.")
+        self.logger.debug(u"closedPrefsConfigUi() method called.")
 
         if userCancelled:
-            self.debugLog(u"User prefs dialog cancelled.")
+            self.logger.debug(u"User prefs dialog cancelled.")
 
         if not userCancelled:
 
-            self.debugLog(u"User prefs saved.")
+            self.logger.debug(u"User prefs saved.")
             #self.debug = valuesDict.get('showDebugInfo', False)
             self.debugextra = valuesDict.get('debugextra', False)
             self.debugtriggers = valuesDict.get('debugtriggers', False)
@@ -347,13 +358,13 @@ class Plugin(indigo.PluginBase):
     # Start 'em up.
     def deviceStartComm(self, dev):
 
-        self.debugLog(u"deviceStartComm() method called.")
+        self.logger.debug(u"deviceStartComm() method called.")
         dev.stateListOrDisplayStateIdChanged()
 
     # Shut 'em down.
     def deviceStopComm(self, dev):
         if self.debugextra:
-            self.debugLog(u"deviceStopComm() method called.")
+            self.logger.debug(u"deviceStopComm() method called.")
         indigo.server.log(u"Stopping device: " + dev.name)
         dev.updateStateOnServer('deviceIsOnline', value=False, uiValue="Offline")
 
@@ -384,14 +395,13 @@ class Plugin(indigo.PluginBase):
                 updateTariff = t.time() + 5
 
                 # Priority online site check on startup or when grid down
-                if (not hasattr(self, 'energysiteid') or self.energysiteid == "" or self.energysiteid is None or
-                        (hasattr(self, 'gridConnected') and self.gridConnected == False)):
+                if not self.energysiteid or self.gridConnected == False:
                     updateOnlineSite = t.time() + 5  # Get site ID immediately
                 else:
                     updateOnlineSite = t.time() + 30
 
                 updateBattRemaining = t.time() + 40
-                lastGridConnected = getattr(self, 'gridConnected', True)
+                lastGridConnected = self.gridConnected
 
                 while self.prefsUpdated ==  False and self.pluginIsShuttingDown == False:
 
@@ -425,31 +435,30 @@ class Plugin(indigo.PluginBase):
                         updateBatt = t.time() + 60
 
                     # Check if grid status changed
-                    if hasattr(self, 'gridConnected') and self.gridConnected != lastGridConnected:
-                        if self.gridConnected == False:
+                    if self.gridConnected != lastGridConnected:
+                        if self.gridConnected == False and not self.energysiteid:
                             # Grid went down - only prioritize if site ID missing
-                            if not hasattr(self,
-                                           'energysiteid') or self.energysiteid == "" or self.energysiteid is None:
-                                updateOnlineSite = t.time() + 2
+                            updateOnlineSite = t.time() + 2
                         updateBattRemaining = t.time() + 5
                         lastGridConnected = self.gridConnected
 
-                    # Update online site info first (needed for battery remaining)
+                    # Update online site info (mode, reserve, storm mode) and tariff.
+                    # First pass also discovers the energy site ID needed by other online calls.
                     if t.time() > updateOnlineSite and self.allowOnline:
-                        if not hasattr(self, 'energysiteid') or self.energysiteid == "" or self.energysiteid is None:
-                            for dev in indigo.devices.itervalues('self.teslaBattery'):
-                                self.parseonlineSiteInfo(dev)
+                        for dev in indigo.devices.itervalues('self.teslaBattery'):
+                            self.parseonlineSiteInfo(dev)
+                        if self.energysiteid:
                             self.get_tariff_rates_online()
-                            updateOnlineSite = t.time() + 60  # Check again in 1 minute if failed
+                            updateOnlineSite = t.time() + 900   # Refresh every 15 minutes
                         else:
-                            updateOnlineSite = t.time() + 3600  # Check again in 1 hour if we have ID
+                            updateOnlineSite = t.time() + 60    # Retry in 1 minute until site ID found
 
                     # Update battery remaining after online site info
                     if t.time() > updateBattRemaining and self.allowOnline:
                         for dev in indigo.devices.itervalues('self.teslaBattery'):
-                            result = self.get_batteryRemaining(dev)
+                            self.get_batteryRemaining(dev)
                         # Set next update interval based on grid status
-                        if hasattr(self, 'gridConnected') and self.gridConnected == False:
+                        if self.gridConnected == False:
                             updateBattRemaining = t.time() + 20  # Every 20 seconds when offline
                         else:
                             updateBattRemaining = t.time() + 600  # Every 10 minutes when online
@@ -462,7 +471,7 @@ class Plugin(indigo.PluginBase):
                     self.sleep(1)
 
         except self.StopThread:
-            self.debugLog(u'Restarting/or error. Stopping  thread.')
+            self.logger.debug(u'Restarting/or error. Stopping  thread.')
             pass
 
 
@@ -515,9 +524,9 @@ class Plugin(indigo.PluginBase):
 
     def get_tariff_rates_online(self, dev=None):
         if self.debugextra:
-            self.logger.debug(u'get_batteryRemaining Called')
+            self.logger.debug(u'get_tariff_rates_online Called')
         if self.energysiteid == "" or self.energysiteid == None:
-            self.logger.debug("No Energy Site ID found.  Cannot get battery remaining time.")
+            self.logger.debug("No Energy Site ID found.  Cannot get tariff rates.")
             return None
 
         response = self.get_site_info_online_command('tariff_rate')
@@ -610,20 +619,27 @@ class Plugin(indigo.PluginBase):
 
     def shutdown(self):
         if self.debugextra:
-            self.debugLog(u"shutdown() method called.")
+            self.logger.debug(u"shutdown() method called.")
+        self.pluginIsShuttingDown = True
+        for session in (self.tesla, self.ownerSession):
+            try:
+                if session is not None:
+                    session.close()
+            except Exception:
+                pass
 
     def startup(self):
         if self.debugextra:
-            self.debugLog(u"Starting Plugin. startup() method called.")
+            self.logger.debug(u"Starting Plugin. startup() method called.")
 
 
     def validatePrefsConfigUi(self, valuesDict):
         if self.debugextra:
-            self.debugLog(u"validatePrefsConfigUi() method called.")
+            self.logger.debug(u"validatePrefsConfigUi() method called.")
 
         error_msg_dict = indigo.Dict()
 
-        # self.errorLog(u"Plugin configuration error: ")
+        # self.logger.error(u"Plugin configuration error: ")
         # also allow retesting on reopening
         valuesDict['loginOK'] = False
         return True, valuesDict
@@ -657,7 +673,7 @@ class Plugin(indigo.PluginBase):
     # Generate Devices
     def generateTeslaDevices(self, valuesDict):
         if self.debugextra:
-            self.debugLog(u'generate Devices run')
+            self.logger.debug(u'generate Devices run')
         try:
             # check Gatewway and IP up
 
@@ -746,7 +762,7 @@ class Plugin(indigo.PluginBase):
 ## Check Connection
     def testConnection(self, valuesDict):
         if self.debugextra:
-            self.debugLog(u'check Connection run')
+            self.logger.debug(u'check Connection run')
         try:
             # check Gatewway and IP up
 
@@ -763,7 +779,7 @@ class Plugin(indigo.PluginBase):
             return valuesDict
 
         except Exception as error:
-            self.errorLog(u'error within checkConnection'+str(error))
+            self.logger.error(u'error within checkConnection'+str(error))
     ##
     def sendcommandslowtimeout(self, cmd):
 
@@ -818,54 +834,146 @@ class Plugin(indigo.PluginBase):
         state = base64.urlsafe_b64encode(os.urandom(16)).rstrip(b"=").decode("utf-8")
         return code_verifier, code_challenge, state
 
-    # Either return a valid TeslaToken of None if login did fail
+    def _tesla_cache_file(self):
+        """ Path of the teslapy token cache.  Kept in Indigo's Preferences folder so it survives
+        plugin updates; migrates the legacy cache.json from inside the plugin bundle if present. """
+        try:
+            folder = os.path.join(indigo.server.getInstallFolderPath(), "Preferences", "Plugins", self.pluginId)
+            os.makedirs(folder, exist_ok=True)
+            cache_file = os.path.join(folder, "cache.json")
+            legacy = os.path.join(os.getcwd(), "cache.json")
+            if not os.path.exists(cache_file) and os.path.exists(legacy):
+                shutil.copy2(legacy, cache_file)
+                self.logger.debug(f"Migrated Tesla token cache to {cache_file}")
+            return cache_file
+        except Exception:
+            self.logger.debug("Could not use Preferences folder for token cache; using plugin folder", exc_info=True)
+            return "cache.json"
 
-    def getauthTokenOnline(self):
+    def _sync_refresh_token(self):
+        """ Tesla may rotate the refresh token on refresh - keep pluginPrefs in step with the cache """
+        new_refresh = (self.tesla.token or {}).get('refresh_token')
+        if new_refresh and new_refresh != self.pluginPrefs.get('refreshToken'):
+            self.pluginPrefs['refreshToken'] = new_refresh
+            self.knownRefreshToken = new_refresh
+            self.logger.debug("Stored updated Tesla refresh token in Plugin Config")
+
+    def getauthTokenOnline(self, force=False):
+        """ Ensure self.pairingToken holds a valid (unexpired) Owner API access token.
+        Refreshes ahead of expiry, or immediately when force=True (e.g. after a 401).
+        Returns True if a usable token is available. """
         if self.debugextra:
             self.logger.debug(u'getauthTokenOnline. Number of Active Threads:' + str(
-                    threading.activeCount()))
+                    threading.active_count()))
 
         if self.username == "":
-            #self.logger.info("Please set password and username within Plugin Config and try again")
-            return
-        ####
+            return False
 
         if self.allowOnline == False:
             self.logger.debug("Online access to Tesla disabled in Plugin Config.  If online features are required,  please enabled in Plugin Config page")
-            return
+            return False
 
-        self.tesla = teslapy.Tesla(self.username)
-        self.logger.debug(f"{self.tesla=}")
+        try:
+            # One teslapy session for the life of the plugin (new one only if the account changes)
+            if self.tesla is None or self.tesla.email != self.username:
+                if self.tesla is not None:
+                    self.tesla.close()
+                self.tesla = teslapy.Tesla(self.username, cache_file=self._tesla_cache_file())
+                self.logger.debug(f"{self.tesla=}")
 
-        self.logger.debug(f"{self.tesla.token=}")
+            token = self.tesla.token or {}
+            prefsRefresh = self.pluginPrefs.get('refreshToken', '') or ''
 
-        if not self.tesla.authorized:
-            if "refreshToken" in self.pluginPrefs:
-                if self.pluginPrefs["refreshToken"] != None:
-                    if len(self.pluginPrefs["refreshToken"]) > 5:
-                        self.tesla.refresh_token(refresh_token=self.pluginPrefs['refreshToken'], timeout=10)
-                    else:
-                        self.logger.info("To use online features please enter Refresh Token in Plugin Config Screen.")
-                        self.pluginPrefs["allowOnline"] = False
-                        return
+            # User pasted a new refresh token into Plugin Config - it takes priority over the cache
+            userChangedToken = len(prefsRefresh) > 5 and prefsRefresh != self.knownRefreshToken
+
+            expires_at = token.get('expires_at') or 0
+            needsRefresh = (force or userChangedToken or not token.get('access_token')
+                            or expires_at - TOKEN_REFRESH_MARGIN < time.time())
+
+            if needsRefresh and not userChangedToken and time.time() < self.nextAuthRetry:
+                # Recent refresh failure - don't hammer Tesla's auth server; a new token in Plugin Config bypasses this
+                self.logger.debug("Skipping Tesla token refresh until " + time.ctime(self.nextAuthRetry))
+                self.pairingToken = ""
+                return False
+
+            if needsRefresh:
+                # Prefer the cached refresh token (most recent rotation); fall back to Plugin Config
+                candidates = []
+                if not userChangedToken and token.get('refresh_token'):
+                    candidates.append(token['refresh_token'])
+                if len(prefsRefresh) > 5 and prefsRefresh not in candidates:
+                    candidates.append(prefsRefresh)
+
+                if not candidates:
+                    self.logger.info("To use online features please enter Refresh Token in Plugin Config Screen.")
+                    self.pluginPrefs["allowOnline"] = False
+                    self.pairingToken = ""
+                    return False
+
+                lastError = None
+                for refresh in candidates:
+                    try:
+                        self.logger.debug("Refreshing Tesla access token")
+                        self.tesla.refresh_token(refresh_token=refresh, timeout=10)
+                        lastError = None
+                        break
+                    except Exception as e:
+                        lastError = e
+                        self.logger.debug(f"Token refresh attempt failed: {e}")
+                if lastError is not None:
+                    raise lastError
+
+                self.knownRefreshToken = prefsRefresh
+                self.nextAuthRetry = 0
+                self.logger.debug("Tesla access token refreshed, valid until " + time.ctime(self.tesla.expires_at))
+
+            self._sync_refresh_token()
+            self.pairingToken = self.tesla.token["access_token"]
+            if self.authFailed:
+                self.logger.info("Tesla online access restored.")
+                self.authFailed = False
+            return True
+
+        except Exception as e:
+            self.pairingToken = ""
+            self.nextAuthRetry = time.time() + TOKEN_RETRY_BACKOFF
+            if self.tesla is not None:
+                # remember which Plugin Config token was tried, so only a newly pasted one bypasses the backoff
+                self.knownRefreshToken = self.pluginPrefs.get('refreshToken', '') or ''
+            if not self.authFailed:
+                self.logger.error(f"Unable to refresh Tesla access token: {e}.  "
+                                  f"Online features unavailable - enter a new Refresh Token in Plugin Config (will retry every 15 minutes).")
+                self.logger.debug("Token refresh exception:", exc_info=True)
+                self.authFailed = True
             else:
-                self.logger.info("To use online features please enter Refresh Token.")
-                self.pluginPrefs["allowOnline"] = False
-                return
+                self.logger.debug(f"Tesla token refresh still failing: {e}")
+            return False
 
-        self.pairingToken = self.tesla.token["access_token"]
-        self.logger.debug(f"{self.tesla.token}")
-        return
-       # else:
-       #     self.logger.debug("Already Authorized with Tesla")
-        # If we get here, we have a valid token
-        self.pairingToken = self.tesla.token["access_token"]
+    def _owner_api(self, method, command, payload=None):
+        """ Call a Tesla Owner API energy-site endpoint with a valid token.
+        On 401 forces a token refresh and retries once.
+        Returns the requests.Response, or None if no token could be obtained. """
+        if not self.getauthTokenOnline():
+            return None
+        url = f"{OWNER_API_BASE}/{self.energysiteid}/{command}"
+        r = None
+        for attempt in (1, 2):
+            headers = {'Authorization': f'Bearer {self.pairingToken}', 'User-Agent': "IndigoDomo"}
+            self.logger.debug(f"Calling {method} {url} payload {payload}")
+            r = self.ownerSession.request(method, url, headers=headers, json=payload, timeout=10)
+            if r.status_code != 401 or attempt == 2:
+                break
+            self.logger.debug("401 Unauthorized - forcing token refresh and retrying")
+            if not self.getauthTokenOnline(force=True):
+                break
+        return r
 
     def changeOperation(self, mode, reservepercentage):
 
         if self.debugextra:
             self.logger.debug(u'Change Operation called. Number of Active Threads:' + str(
-                threading.activeCount()))
+                threading.active_count()))
 
         ## 1.20.0 Changes to https and SSL for Tesla Software
         # Not backward compatible with others... annoyingly
@@ -913,170 +1021,78 @@ class Plugin(indigo.PluginBase):
             self.connected = False
 
     def get_site_info_online_command(self, command):
+        """ GET an energy-site endpoint (e.g. site_info, backup_time_remaining, tariff_rate).
+        Returns parsed JSON, or "" on failure. """
         try:
-            self.getauthTokenOnline()  ## Update Token if needed!
-
-            url = f"https://owner-api.teslamotors.com/api/1/energy_sites/{self.energysiteid}/{command}"
-            headers = {
-                'Authorization': f'Bearer {self.pairingToken}',
-                'User-Agent': "IndigoDomo"
-            }
-            self.logger.debug(f"Calling {url} with headers: {headers}")
-            r = requests.get(url=url, headers=headers, timeout=10, verify=False)
+            r = self._owner_api('GET', command)
+            if r is None:
+                return ""
             if r.status_code == 200:
                 self.logger.debug(str(r.text))
                 return r.json()
-            elif r.status_code == 401:
-                self.logger.debug("401 Unauthorized - refreshing auth token")
-                self.getauthTokenOnline()
-                self.sleep(5)
-                # Retry the same request
-                ## Update the token idiot!
-                url = f"https://owner-api.teslamotors.com/api/1/energy_sites/{self.energysiteid}/{command}"
-                headers = {
-                    'Authorization': f'Bearer {self.pairingToken}',
-                    'User-Agent': "IndigoDomo"
-                }
-                try:
-                    r = requests.get(url, headers=headers, timeout=10)
-                    if r.status_code == 200:
-                        self.logger.debug(str(r.text))
-                        return r.json()
-                    else:
-                        self.logger.info(f"Retry failed with status {r.status_code}: {str(r.text)}")
-                        return ""
-                except Exception as e:
-                    self.logger.info(f"Retry request failed: {str(e)}")
-                    return ""
-            else:
-                self.logger.info(f"Error fetching site info: {r.status_code} - {r.text}")
-                return ""
-
-        except Exception as e:
-            self.logger.exception(f"Caught Exception setting Operation: {repr(e)}")
-            self.logger.debug(f"Exception setting Operation: {e}")
+            self.logger.info(f"Error fetching {command}: {r.status_code} - {r.text}")
             return ""
-
+        except requests.exceptions.RequestException as e:
+            self.logger.info(f"Tesla Owner API request for {command} failed: {e}")
+            return ""
+        except Exception as e:
+            self.logger.exception(f"Caught Exception fetching {command}: {repr(e)}")
+            return ""
 
     def getsiteInfoOnline(self):
-        try:
-            url = "https://owner-api.teslamotors.com/api/1/energy_sites/"+str(self.energysiteid)+"/site_info"
+        return self.get_site_info_online_command('site_info')
 
-            headers = {'Authorization': 'Bearer ' + str(self.pairingToken),
-                       'User-Agent': "IndigoDomo"}
-
-            self.logger.debug( "Calling " + str(url) + " with headers:" + str(headers) )
-            r = requests.get(url=url, headers=headers, timeout=10, verify=False)
-            if r.status_code == 200:
-                self.logger.debug(str(r.text))
-                return r.json()
-            elif r.status_code == 401:
-                self.logger.debug("401 Unauthorized - refreshing auth token")
-                self.getauthTokenOnline()
-                self.sleep(5)
-                # Retry the same request
-                ## Update the token idiot!
-                url = f"https://owner-api.teslamotors.com/api/1/energy_sites/{self.energysiteid}/site_info"
-                headers = {
-                    'Authorization': f'Bearer {self.pairingToken}',
-                    'User-Agent': "IndigoDomo"
-                }
-                try:
-                    r = requests.get(url, headers=headers, timeout=10)
-                    if r.status_code == 200:
-                        self.logger.debug(str(r.text))
-                        return r.json()
-                    else:
-                        self.logger.info(f"Retry failed with status {r.status_code}: {str(r.text)}")
-                        return ""
-                except Exception as e:
-                    self.logger.info(f"Retry request failed: {str(e)}")
-                    return ""
-            else:
-                self.logger.info(f"Error fetching site info: {r.status_code} - {r.text}")
-                return ""
-
-        except Exception as e:
-            self.logger.exception("Caught Exception setting Operation : " + repr(e))
-            self.logger.debug("Exception setting Operation" + str(e))
-            return ""
+    def _post_owner_api(self, command, payload):
+        """ POST to an energy-site endpoint. Returns True on HTTP 200. """
+        r = self._owner_api('POST', command, payload)
+        if r is None:
+            self.logger.error(f"Cannot send {command} command - no valid Tesla access token.")
+            return False
+        if r.status_code == 200:
+            self.logger.debug(str(r.text))
+            return True
+        self.logger.error(f"{command} command failed: {r.status_code} - {r.text}")
+        return False
 
     def changeBatteryReserveOnline(self, reservepercentage):
         if self.debugextra:
             self.logger.debug(u'Change Battery Reserve Alone called. Number of Active Threads:' + str(
-                threading.activeCount()))
+                threading.active_count()))
         try:
             percentage = float("%.1f" % float(reservepercentage))
-
-            # percentage = int(reservepercentage)
-
             self.logger.debug("Reserve Percentage is :" + str(percentage) + " and prior " + str(reservepercentage))
-
-            url = "https://owner-api.teslamotors.com/api/1/energy_sites/" + str(self.energysiteid) + "/backup"
-            headers = {'Authorization': 'Bearer ' + str(self.pairingToken)}
-            payload = {"backup_reserve_percent": percentage}
-            self.logger.debug(
-                "Calling " + str(url) + " with headers:" + str(headers) + " and payload " + str(payload))
-            r = requests.post(url=url, json=payload, headers=headers, timeout=10, verify=False)
-            if r.status_code == 200:
-                self.logger.debug(str(r.text))
-                return True
-            else:
-                self.logger.error(str(r.text))
-                return False
-            ##  Now update battery reserve percentage
+            return self._post_owner_api('backup', {"backup_reserve_percent": percentage})
 
         except Exception as e:
             self.logger.exception("Caught Exception setting Operation : " + repr(e))
-            self.logger.debug("Exception setting Operation" + str(e))
             self.connected = False
+            return False
 
     def changeOperationOnline(self, mode, reservepercentage, setreserve):
 
         if self.debugextra:
             self.logger.debug(u'Change OperationOnline called. Number of Active Threads:' + str(
-                threading.activeCount()))
+                threading.active_count()))
 
         try:
-            url = "https://owner-api.teslamotors.com/api/1/energy_sites/"+str(self.energysiteid)+"/operation"
-            headers = {'Authorization': 'Bearer ' + str(self.pairingToken)}
-            payload = {"default_real_mode": str(mode)}
-            self.logger.debug( "Calling " + str(url) + " with headers:" + str(headers) + " and payload " + str(payload))
-            r = requests.post(url=url, json=payload, headers=headers, timeout=10, verify=False)
-            if r.status_code == 200:
-                self.logger.debug(str(r.text))
-            else:
-                self.logger.error(str(r.text))
+            if not self._post_owner_api('operation', {"default_real_mode": str(mode)}):
                 return False
-            ##  Now update battery reserve percentage
 
             if setreserve is False:
                 self.logger.debug("Skipping Setting Reserve as not selected to do so")
                 return True
             try:
                 percentage = float("%.1f" % float(reservepercentage))
-            except:
+            except (TypeError, ValueError):
                 self.logger.error("Error in Setting Percentage - please correct input")
-                return
-
-            url = "https://owner-api.teslamotors.com/api/1/energy_sites/" + str(self.energysiteid) + "/backup"
-            headers = {'Authorization': 'Bearer ' + str(self.pairingToken)}
-            payload = {"backup_reserve_percent": percentage}
-            self.logger.debug(
-                "Calling " + str(url) + " with headers:" + str(headers) + " and payload " + str(payload))
-            r = requests.post(url=url, json=payload, headers=headers, timeout=10, verify=False)
-            if r.status_code == 200:
-                self.logger.debug(str(r.text))
-                return True
-            else:
-                self.logger.error(str(r.text))
                 return False
-        ##  Now update battery reserve percentage
+
+            return self._post_owner_api('backup', {"backup_reserve_percent": percentage})
 
         except Exception as e:
             self.logger.exception("Caught Exception setting Operation : " + repr(e))
-            self.logger.debug("Exception setting Operation" + str(e))
             self.connected = False
+            return False
 
 
     def setBatteryReserve(self, action):
@@ -1111,9 +1127,6 @@ class Plugin(indigo.PluginBase):
                 else:
                     self.logger.info(u'Energy Site Info ID not found/returned..')
 
-                # revoke token
-                self.revokeToken()
-                self.pairingToken=""
 
             else:
                 self.logger.info("Failed to get Installer Pairing token.  Serial number should be installer password.")
@@ -1218,9 +1231,6 @@ class Plugin(indigo.PluginBase):
                 else:
                     self.logger.info(u'Energy Site Info ID not found/returned..')
 
-                # revoke token
-                self.revokeToken()
-                self.pairingToken=""
 
             else:
                 self.logger.info("Failed to get Installer Pairing token. Check username and refresh token in Plugin Config.")
@@ -1232,42 +1242,24 @@ class Plugin(indigo.PluginBase):
             self.logger.debug("Error change Operation Mode :" + str(e))
             self.changingoperationalmode = False
 
-    def revokeToken(self):
-
-        if self.debugextra:
-            self.logger.debug(u'revokeToken - Called:' )
-
-        try:
-            url = "https://owner-api.teslamotors.com/oauth/revoke"
-            payload = {'token': str(self.pairingToken)}
-
-            headers = {'content-type': 'application/json'}
-
-
-            self.logger.debug("Calling " + str(url) + " with payload:" + str(payload))
-            r = requests.post(url=url, json=payload, headers=headers, timeout=20, verify=False)
-
-            if r.status_code == 200:
-                self.logger.debug(str(r.text))
-                jsonResponse = r.json()
-            else:
-                self.logger.debug("revoke Token Error:"+str(r.text)+" and return code:"+str(r.status_code))
-                self.logger.debug(str(r.text))
-                return ""
-
-        except Exception as e:
-            self.logger.exception("Error getsiteInfo Operation : " + repr(e))
-            self.logger.debug("Error getsiteInfo Operation" + str(e))
-
     def getsiteInfo(self, localtoken):
 
         if self.debugextra:
             self.logger.debug(u'getsiteInfo - Called:' )
 
+        # The energy site ID never changes - only look it up once per session
+        if self.energysiteid:
+            return self.energysiteid
+
         try:
 
             product_list = self.tesla.battery_list()
             self.logger.debug(f"self.telsa Product List {product_list}")
+
+            if not product_list:
+                self.logger.info("No Tesla energy site/battery found on this Tesla account.")
+                self.energysiteid = ""
+                return ""
 
             if 'energy_site_id' in product_list[0]:
                 self.energysiteid = product_list[0]['energy_site_id']
@@ -1292,7 +1284,7 @@ class Plugin(indigo.PluginBase):
 
         if self.debugextra:
             self.logger.debug(u'setSiteMasterRun - 0.5.2 called. Number of Active Threads:' + str(
-                threading.activeCount()))
+                threading.active_count()))
 
         if self.serverip == '':
             self.logger.debug(u'No IP address Entered..')
@@ -1324,7 +1316,7 @@ class Plugin(indigo.PluginBase):
 
         if self.debugextra:
             self.logger.debug(u'setConfigCompleted called. Number of Active Threads:' + str(
-                threading.activeCount()))
+                threading.active_count()))
 
         if self.serverip == '':
             self.logger.debug(u'No IP address Entered..')
@@ -1352,7 +1344,7 @@ class Plugin(indigo.PluginBase):
 
         if self.debugextra:
             self.logger.debug(u'ThreadSendCommand called. Number of Active Threads:' + str(
-                    threading.activeCount()))
+                    threading.active_count()))
 
         if self.changingoperationalmode:
             self.logger.debug("Changing Operational Mode pausing updating Powerwall")
@@ -1761,22 +1753,10 @@ class Plugin(indigo.PluginBase):
             for triggerId, trigger in sorted(self.triggers.items()):
 
                 self.logger.debug("Checking Trigger %s (%s), Type: %s,  and event : %s" % (trigger.name, trigger.id, trigger.pluginTypeId,  triggertype))
-                #self.logger.error(str(trigger))
-                if trigger.pluginTypeId == "gridLoss" and triggertype =='gridLoss':
+                # Event ids in Events.xml match the triggertype names used by the fill* functions
+                if trigger.pluginTypeId == triggertype:
                     if self.debugtriggers:
-                        self.logger.debug("===== Executing gridLoss Trigger %s (%d)" % (trigger.name, trigger.id))
-                    indigo.trigger.execute(trigger)
-                elif trigger.pluginTypeId == "gridRestored" and triggertype =='gridRestored':
-                    if self.debugtriggers:
-                        self.logger.debug("===== Executing Grid Restored Trigger %s (%d)" % (trigger.name, trigger.id))
-                    indigo.trigger.execute(trigger)
-                elif trigger.pluginTypeId == "batteryCharging" and triggertype =='batteryCharging':
-                    if self.debugtriggers:
-                        self.logger.debug("===== Executing Battery Starts Charging Trigger %s (%d)" % (trigger.name, trigger.id))
-                    indigo.trigger.execute(trigger)
-                elif trigger.pluginTypeId == "batteryDischarging" and triggertype =='batteryDischarging':
-                    if self.debugtriggers:
-                        self.logger.debug("===== Executing Battery Starts Discharging Trigger %s (%d)" % (trigger.name, trigger.id))
+                        self.logger.debug("===== Executing %s Trigger %s (%d)" % (triggertype, trigger.name, trigger.id))
                     indigo.trigger.execute(trigger)
                 else:
                     if self.debugtriggers:

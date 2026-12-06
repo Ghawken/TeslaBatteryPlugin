@@ -1,1 +1,4 @@
 /TeslaBattery.indigoPlugin/Contents/Server Plugin/cache.json
+.DS_Store
+__pycache__/
+.idea/

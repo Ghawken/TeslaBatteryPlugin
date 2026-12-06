@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<Events>
+    <SupportURL>https://github.com/Ghawken/TeslaBatteryPlugin/wiki</SupportURL>
+    <Event id="gridLoss">
+        <Name>Grid Loss / Power Outage</Name>
+    </Event>
+    <Event id="gridRestored">
+        <Name>Grid Restored</Name>
+    </Event>
+    <Event id="gridFault">
+        <Name>Grid Fault Detected</Name>
+    </Event>
+    <Event id="batteryCharging">
+        <Name>Battery Starts Charging</Name>
+    </Event>
+    <Event id="batteryDischarging">
+        <Name>Battery Starts Discharging</Name>
+    </Event>
+    <Event id="solarExporting">
+        <Name>Solar Starts Exporting to Grid</Name>
+    </Event>
+</Events>
